@@ -7,7 +7,6 @@ similar or identical to those that would have been sent by the browser. Tabs
 open with WebDriver's New Window command, which a popup blocker does not refuse.
 """
 import http.server
-import json
 import logging
 import threading
 import urllib.parse
@@ -16,7 +15,6 @@ from typing import Any
 import requests
 import tldextract
 from selenium.common.exceptions import NoSuchWindowException
-from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.utils import free_port
 from selenium.webdriver.remote.webdriver import WebDriver
 
@@ -70,7 +68,7 @@ def run_http_server(request_handler_class):
         try:
             # A single-threaded server blocks on Chrome's idle preconnects.
             httpd = http.server.ThreadingHTTPServer(
-                ('', port), request_handler_class)
+                ('127.0.0.1', port), request_handler_class)
             break
         except OSError:
             pass
@@ -200,16 +198,6 @@ class RequestsSessionMixin:
         super().__init__(*args, **kwargs)
         self.requests_session = requests.Session()
         self.__has_webdriver_request_headers = False
-
-    def add_cookie(self, cookie_dict):
-        try:
-            super().add_cookie(cookie_dict)
-        except WebDriverException as exception:
-            if exception.msg == 'Document is cookie-averse':
-                raise
-            details = json.loads(exception.msg)
-            if details['errorMessage'] == 'Unable to set Cookie':
-                raise
 
     def request(
         self, method: str, url: str, **kwargs: Any) -> requests.Response:

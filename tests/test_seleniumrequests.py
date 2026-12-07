@@ -275,6 +275,18 @@ def test_header_capture_failure_restores_window():
     assert calls == ['new_window', 'close', ('window', 'original')]
 
 
+def test_capture_server_listens_on_loopback_only():
+    """Verify the capture server refuses a connection to another address.
+
+    Mutation: binding '' (all interfaces) in place of '127.0.0.1'.
+    Oracle: 127.0.0.2, a Linux loopback address the server must refuse.
+    """
+    address = run_http_server(request_module._HTTPRequestHandler)
+
+    with pytest.raises(requests.ConnectionError):
+        requests.get(address.replace('127.0.0.1', '127.0.0.2'), timeout=5)
+
+
 for webdriver_class, versions in WEBDRIVER_CLASSES:
     for version in versions:
         name = webdriver_class.__name__.lower()
