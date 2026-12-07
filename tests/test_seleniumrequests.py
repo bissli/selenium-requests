@@ -1,9 +1,11 @@
 import concurrent.futures
+import email.utils
 import http.cookies
 import http.server
 import json
 import logging
 import socket
+import time
 import types
 
 import pytest
@@ -192,6 +194,33 @@ def blocking_chrome():
     driver.quit()
 
 
+COOKIE_EXPIRES_EPOCH = int(time.time()) + 30 * 86400
+COOKIE_EXPIRES = email.utils.formatdate(COOKIE_EXPIRES_EPOCH, usegmt=True)
+
+
+@pytest.fixture
+def recording_server():
+    """Address and request-path list of a server whose /set-cookie path
+    sets cookie some=cookie with Path=/sub and COOKIE_EXPIRES.
+    """
+    paths = []
+
+    class RecordingRequestHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(200)
+            if self.path == '/set-cookie':
+                self.send_header(
+                    'set-cookie', f'some=cookie; Path=/sub; Expires={COOKIE_EXPIRES}')
+            self.end_headers()
+            self.wfile.write(b'<html></html>')
+
+        def log_message(self, format, *args):
+            pass
+
+    return run_http_server(RecordingRequestHandler), paths
+
+
 def test_chrome_request_with_popup_blocker(blocking_chrome, echo_header_server):
     """Verify request() sends the page's headers under Chrome's popup blocker.
 
@@ -213,6 +242,86 @@ def test_chrome_request_with_popup_blocker(blocking_chrome, echo_header_server):
     assert sent_headers['sec-fetch-dest'] == 'document'
     assert blocking_chrome.window_handles == [original_window_handle]
     assert blocking_chrome.current_window_handle == original_window_handle
+
+
+def test_chrome_request_reuses_window_on_domain(blocking_chrome, recording_server):
+    """Verify request() reuses a background window on the URL's domain.
+
+    Mutation: the domain predicate never matching, so a new tab loads '/'.
+    Oracle: the server's path log, which holds only the request's own path
+      besides Chrome's late favicon fetch.
+    """
+    address, paths = recording_server
+    blocking_chrome.get(address)
+    blocking_chrome.switch_to.new_window('tab')
+    blocking_chrome.get(address.replace('127.0.0.1', 'localhost'))
+    paths.clear()
+
+    blocking_chrome.request('GET', f'{address}/api')
+
+    assert [path for path in paths if path != '/favicon.ico'] == ['/api']
+
+
+def test_chrome_request_cookie_kwarg_overrides_browser(
+    blocking_chrome, echo_header_server):
+    """Verify a cookies= value beats a browser cookie of the same name.
+
+    Mutation: browser cookies merged over the cookies= argument.
+    Oracle: the cookie header the echo server received.
+    """
+    blocking_chrome.get(echo_header_server)
+    blocking_chrome.add_cookie({'name': 'shared', 'value': 'browser'})
+
+    response = blocking_chrome.request(
+        'GET', echo_header_server, cookies={'shared': 'kwarg'})
+    sent_headers = requests.structures.CaseInsensitiveDict(
+        json.loads(response.headers['echo']))
+    sent_cookies = http.cookies.SimpleCookie()
+    sent_cookies.load(sent_headers['cookie'])
+
+    assert sent_cookies['shared'].value == 'kwarg'
+
+
+def test_chrome_request_copies_cookie_expiry_and_path(
+    blocking_chrome, recording_server):
+    """Verify a response cookie reaches the browser with its expiry and path.
+
+    Mutation: the expiry or the path dropped from the copied cookie.
+    Oracle: COOKIE_EXPIRES_EPOCH, 30 days out, inside Chrome's 400-day
+      cookie cap, and the Path=/sub the server sent.
+    """
+    address, paths = recording_server
+
+    blocking_chrome.request('GET', f'{address}/set-cookie')
+    blocking_chrome.get(f'{address}/sub/page')
+    cookie = blocking_chrome.get_cookie('some')
+
+    assert cookie['expiry'] == COOKIE_EXPIRES_EPOCH
+    assert cookie['path'] == '/sub'
+
+
+def test_chrome_request_captures_headers_once(
+    blocking_chrome, echo_header_server, monkeypatch):
+    """Verify request() captures the browser's headers on the first call only.
+
+    Mutation: the captured-headers flag never set, so each call reopens
+      the capture tab.
+    Oracle: a wrapper that records each call to the capture function.
+    """
+    capture_calls = []
+    real_capture = request_module.get_webdriver_request_headers
+
+    def recording_capture(webdriver):
+        capture_calls.append(webdriver)
+        return real_capture(webdriver)
+
+    monkeypatch.setattr(
+        request_module, 'get_webdriver_request_headers', recording_capture)
+
+    blocking_chrome.request('GET', echo_header_server)
+    blocking_chrome.request('GET', echo_header_server)
+
+    assert len(capture_calls) == 1
 
 
 def test_chrome_request_failure_restores_window(blocking_chrome):
