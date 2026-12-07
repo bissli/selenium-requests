@@ -1,39 +1,37 @@
-import os
+import concurrent.futures
+import http.cookies
+import http.server
 import json
-import sys
+import logging
 
 import pytest
 import requests
-import http.server
-import http.cookies
-
 from selenium import webdriver
-from seleniumrequests import Firefox, Chrome, Remote
-from seleniumrequests.request import run_http_server
 from selenium.webdriver.chrome.service import Service as ChromeService
-
+from seleniumrequests import Chrome, Firefox
+from seleniumrequests.request import run_http_server
 from smart_webdriver_manager import ChromeDriverManager
 
-import logging
 logger = logging.getLogger(__name__)
 
 WEBDRIVER_CLASSES = [(Chrome, [95, 100, 106, 113]), (Firefox, ['*'])]
 
 
-@pytest.fixture(scope='function')
+@pytest.fixture
 def dummy_server(request):
     class DummyRequestHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.end_headers()
-            self.wfile.write("<html></html>".encode("utf-8"))
+            self.wfile.write(b'<html></html>')
+
         def log_message(self, format, *args):
             pass
     dummy_server = run_http_server(DummyRequestHandler)
     return dummy_server
 
 
-@pytest.fixture(scope='function')
+@pytest.fixture
 def echo_header_server(request):
     class EchoHeaderRequestHandler(http.server.BaseHTTPRequestHandler):
         """Server returns header with echo=data
@@ -41,26 +39,28 @@ def echo_header_server(request):
         def do_GET(self):
             data = json.dumps(dict(self.headers))
             self.send_response(200)
-            self.send_header("echo", data)
+            self.send_header('echo', data)
             self.end_headers()
-            self.wfile.write("<html></html>".encode("utf-8"))
+            self.wfile.write(b'<html></html>')
+
         def log_message(self, format, *args):
             http.server.BaseHTTPRequestHandler.log_message(self, format, *args)
     echo_header_server = run_http_server(EchoHeaderRequestHandler)
     return echo_header_server
 
 
-@pytest.fixture(scope='function')
+@pytest.fixture
 def set_cookie_server(request):
     class SetCookieRequestHandler(http.server.BaseHTTPRequestHandler):
         """Server returns some=cookie cookie in the response
         """
         def do_GET(self):
             self.send_response(200)
-            if "set-cookie" in self.headers:
-                self.send_header("set-cookie", "some=cookie")
+            if 'set-cookie' in self.headers:
+                self.send_header('set-cookie', 'some=cookie')
             self.end_headers()
-            self.wfile.write("<html></html>".encode("utf-8"))
+            self.wfile.write(b'<html></html>')
+
         def log_message(self, format, *args):
             pass
     set_cookie_server = run_http_server(SetCookieRequestHandler)
@@ -96,16 +96,16 @@ def make_window_handling_test(webdriver_class, version):
         webdriver.get(dummy_server)
         original_window_handle = webdriver.current_window_handle
         webdriver.execute_script(f"window.open('{dummy_server}', '_blank');")
-        logger.info(f"Opened blank window {dummy_server}")
+        logger.info(f'Opened blank window {dummy_server}')
 
         original_window_handles = set(webdriver.window_handles)
-        webdriver.request("GET", "https://www.google.com/")
+        webdriver.request('GET', 'https://www.google.com/')
 
         assert webdriver.current_window_handle == original_window_handle
-        assert set(webdriver.window_handles) == original_window_handles # no additional windows opened
+        assert set(webdriver.window_handles) == original_window_handles  # no additional windows opened
 
         webdriver.quit()
-        logger.info(f"Quit webdriver")
+        logger.info('Quit webdriver')
 
     return test_window_handling
 
@@ -118,29 +118,33 @@ def make_headers_test(webdriver_class, version):
         # TODO: Add more cookie examples with additional fields, such as
         # expires, path, comment, max-age, secure, version, httponly
         cookies = (
-            {"domain": "127.0.0.1", "name": "hello", "value": "world"},
-            {"domain": "127.0.0.1", "name": "another", "value": "cookie"},
+            {'domain': '127.0.0.1', 'name': 'hello', 'value': 'world'},
+            {'domain': '127.0.0.1', 'name': 'another', 'value': 'cookie'},
         )
-        webdriver.get(echo_header_server) # open page prior to setting cookies
+        webdriver.get(echo_header_server)  # open page prior to setting cookies
         for cookie in cookies:
-            logger.info(f"Added {cookie}")
+            logger.info(f'Added {cookie}')
             webdriver.add_cookie(cookie)
-        logger.info(f"Requesting {echo_header_server} with extra cookies")
-        response = webdriver.request("GET", echo_header_server, headers={"extra": "header"}, cookies={"extra": "cookie"})
-        logger.info(f"Got response")
-        sent_headers = requests.structures.CaseInsensitiveDict(json.loads(response.headers["echo"]))
+        logger.info(f'Requesting {echo_header_server} with extra cookies')
+        response = webdriver.request('GET', echo_header_server, headers={'extra': 'header'}, cookies={'extra': 'cookie'})
+        logger.info('Got response')
+        sent_headers = requests.structures.CaseInsensitiveDict(json.loads(response.headers['echo']))
 
         # Simply assert that the User-Agent isn't requests' default one, which
         # means that it and the rest of the headers must have been overwritten
-        assert sent_headers["user-agent"] != requests.utils.default_user_agent()
+        assert sent_headers['user-agent'] != requests.utils.default_user_agent()
         # Check if the additional header was sent as well
-        assert "extra" in sent_headers and sent_headers["extra"] == "header"
+        assert 'extra' in sent_headers
+        assert sent_headers['extra'] == 'header'
         cookies = http.cookies.SimpleCookie()
-        cookies.load(sent_headers["cookie"])
-        assert "hello" in cookies and cookies["hello"].value == "world"
-        assert "another" in cookies and cookies["another"].value == "cookie"
+        cookies.load(sent_headers['cookie'])
+        assert 'hello' in cookies
+        assert cookies['hello'].value == 'world'
+        assert 'another' in cookies
+        assert cookies['another'].value == 'cookie'
         # Check if the additional cookie was sent as well
-        assert "extra" in cookies and cookies["extra"].value == "cookie"
+        assert 'extra' in cookies
+        assert cookies['extra'].value == 'cookie'
 
         webdriver.quit()
 
@@ -155,12 +159,13 @@ def make_cookie_test(webdriver_class, version):
         # Make sure that the WebDriver itself doesn't receive the Set-Cookie
         # header, instead the requests request should receive it and set it
         # manually within the WebDriver instance.
-        webdriver.request("GET", set_cookie_server, headers={"set-cookie": ""})
+        webdriver.request('GET', set_cookie_server, headers={'set-cookie': ''})
         # Open the URL so that we can actually get the cookies
         webdriver.get(set_cookie_server)
 
         cookie = webdriver.get_cookies()[0]
-        assert cookie["name"] == "some" and cookie["value"] == "cookie"
+        assert cookie['name'] == 'some'
+        assert cookie['value'] == 'cookie'
         # TODO: Improve this
         # Ensure that the Requests session cookies were cleared and only
         # cookies directly taken from the WebDriver instance are used
@@ -171,9 +176,39 @@ def make_cookie_test(webdriver_class, version):
     return test_cookies
 
 
+def test_chrome_request_with_popup_blocker(echo_header_server):
+    """Verify request() sends the page's headers under Chrome's popup blocker.
+
+    Mutation: script window.open() in place of new_window('tab'), or the
+      capture server recording the /favicon.ico request.
+    Oracle: requests' default User-Agent; Sec-Fetch-Dest 'document', which
+      Chrome sends for a page and not an icon; the one original window.
+    """
+    options = webdriver.ChromeOptions()
+    options.add_argument('--headless=new')
+    options.add_experimental_option('excludeSwitches', ['disable-popup-blocking'])
+    driver = Chrome(options=options)
+    try:
+        original_window_handle = driver.current_window_handle
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(driver.request, 'GET', echo_header_server)
+        # Without this, the executor's exit waits on a hung request().
+        executor.shutdown(wait=False)
+        response = future.result(timeout=60)
+        sent_headers = requests.structures.CaseInsensitiveDict(
+            json.loads(response.headers['echo']))
+
+        assert sent_headers['user-agent'] != requests.utils.default_user_agent()
+        assert sent_headers['sec-fetch-dest'] == 'document'
+        assert driver.window_handles == [original_window_handle]
+        assert driver.current_window_handle == original_window_handle
+    finally:
+        driver.quit()
+
+
 for webdriver_class, versions in WEBDRIVER_CLASSES:
     for version in versions:
         name = webdriver_class.__name__.lower()
-        globals()[f"test_{name}_{version}_window_handling"] = make_window_handling_test(webdriver_class, version)
-        globals()[f"test_{name}_{version}_set_cookie"] = make_cookie_test(webdriver_class, version)
-        globals()[f"test_{name}_{version}_headers"] = make_headers_test(webdriver_class, version)
+        globals()[f'test_{name}_{version}_window_handling'] = make_window_handling_test(webdriver_class, version)
+        globals()[f'test_{name}_{version}_set_cookie'] = make_cookie_test(webdriver_class, version)
+        globals()[f'test_{name}_{version}_headers'] = make_headers_test(webdriver_class, version)

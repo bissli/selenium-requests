@@ -3,35 +3,28 @@
 The module spawns a simple HTTP server to copy and later emulate the
 request headers that are sent by the browser controlled by the WebDriver. This
 is done so that manual HTTP requests can be made with another library that look
-similar or identical to those that would have been sent by the browser. Since this
-process simply needs to open a new window and navigate to the localhost URL for
-less than a second, the window can be immediately closed again. This immediate
-closing is handled by JavaScript in the HTML of the opened page, which simply
-calls window.close() as soon as the page has loaded.
+similar or identical to those that would have been sent by the browser. Tabs
+open with WebDriver's New Window command, which a popup blocker does not refuse.
 """
-import threading
-import warnings
 import http.server
-import urllib.parse
-import time
 import json
+import logging
+import threading
+import time
+import urllib.parse
+from typing import Any
 
 import requests
 import tldextract
-
-from selenium.common.exceptions import NoSuchWindowException, WebDriverException
+from selenium.common.exceptions import NoSuchWindowException, TimeoutException
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.utils import free_port
+from selenium.webdriver.remote.webdriver import WebDriver
 
-import logging
 logger = logging.getLogger(__name__)
 
 
-FIND_WINDOW_HANDLE_WARNING = (
-    "Created window handle could not be found reliably. Using less reliable "
-    "alternative method. JavaScript redirects are not supported and an "
-    "additional GET request might be made for the requested URL."
-)
-
+HEADERS_TIMEOUT_SECONDS = 10
 HEADERS = None
 UPDATER_HEADERS_MUTEX = threading.Semaphore()
 UPDATER_HEADERS_MUTEX.acquire()
@@ -48,20 +41,19 @@ class _HTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     """
     def do_GET(self):
         global HEADERS
+        if self.path != '/':
+            self.send_error(404)
+            return
         HEADERS = requests.structures.CaseInsensitiveDict(self.headers)
         UPDATER_HEADERS_MUTEX.release()
 
         self.send_response(200)
         self.end_headers()
-        self.wfile.write('<script type="text/javascript">window.close();</script>'.encode("utf-8"))
+        self.wfile.write(b'<html></html>')
 
     def log_message(self, format, *args):
         """Log an arbitrary message and prepend the given thread name."""
-        logger.debug("[ {} ] {} - [{}] {}".format(
-            threading.current_thread().name,
-            self.address_string(),
-            self.log_date_time_string(),
-            format%args))
+        logger.debug(f'[ {threading.current_thread().name} ] {self.address_string()} - [{self.log_date_time_string()}] {format % args}')
 
 
 def run_http_server(request_handler_class):
@@ -75,13 +67,16 @@ def run_http_server(request_handler_class):
     ...     print("Code:", f.status_code)
     Code: 200
     """
-    while True: # loop until bind port
+    while True:  # loop until bind port
         port = free_port()
         try:
-            httpd = http.server.HTTPServer(("", port), request_handler_class)
+            # A single-threaded server blocks on Chrome's idle preconnects.
+            httpd = http.server.ThreadingHTTPServer(
+                ('', port), request_handler_class)
             break
         except OSError:
             pass
+
     def serve_forever(httpd):
         with httpd:
             httpd.serve_forever()
@@ -89,52 +84,50 @@ def run_http_server(request_handler_class):
     thread = threading.Thread(target=serve_forever, args=(httpd,))
     thread.daemon = True
     thread.start()
-    logger.info(f"started HTTP sever on port {port}")
-    return f"http://127.0.0.1:{port:d}"
+    logger.info(f'started HTTP sever on port {port}')
+    return f'http://127.0.0.1:{port:d}'
 
 
-def get_webdriver_request_headers(webdriver):
+def get_webdriver_request_headers(
+    webdriver: WebDriver) -> requests.structures.CaseInsensitiveDict:
+    """Request headers the browser sends, captured on a local server.
 
+    Parameters
+    ----------
+    webdriver : WebDriver
+        The current window stays current.
+
+    Returns
+    -------
+    requests.structures.CaseInsensitiveDict
+        The browser's request headers, without Host.
+
+    Raises
+    ------
+    SeleniumRequestsException
+        No request reached the local server within HEADERS_TIMEOUT_SECONDS.
+    """
+    global HEADERS
     address = run_http_server(_HTTPRequestHandler)
     original_window_handle = webdriver.current_window_handle
-    current_handles = webdriver.window_handles
 
-    def get_headers():
-        """Timing issue with HTTPRequestHander loading on the thread;
-        open two windows to capture headers
-        """
-        load = f"""
-            window.open('{address}', '_blank');
-            window.open('{address}', '_blank');
-        """
-        webdriver.execute_script(load)
-        time.sleep(0.5)
-        new_handles = webdriver.window_handles
-        for handle in new_handles:
-            if handle not in current_handles:
-                webdriver.switch_to.window(handle)
-                webdriver.close()
+    webdriver.switch_to.new_window('tab')
+    webdriver.get(address)
+    webdriver.close()
+    webdriver.switch_to.window(original_window_handle)
 
-    global HEADERS
-    while not HEADERS:
-        try:
-            get_headers()
-        except NoSuchWindowException:
-            logger.error("Unable to acquire webdriver resources for scrape. Exiting.")
-            raise SeleniumRequestsException()
-
-    UPDATER_HEADERS_MUTEX.acquire()
-    webdriver.switch_to.window(original_window_handle) # NOT optional
+    if not UPDATER_HEADERS_MUTEX.acquire(timeout=HEADERS_TIMEOUT_SECONDS):
+        raise SeleniumRequestsException(f'no request reached {address}')
     headers = HEADERS
     HEADERS = None
 
     # Remove the host header, which will simply contain the localhost address of the HTTPRequestHandler instance
-    del headers["host"]
+    del headers['host']
     return headers
 
 
 def prepare_requests_cookies(webdriver_cookies):
-    return {str(cookie["name"]): str(cookie["value"]) for cookie in webdriver_cookies}
+    return {str(cookie['name']): str(cookie['value']) for cookie in webdriver_cookies}
 
 
 def get_tld(url):
@@ -156,7 +149,7 @@ def get_tld(url):
     # unchanged.
     if not components.registered_domain:
         try:
-            return url.split("://", 1)[1].split(":", 1)[0].split("/", 1)[0]
+            return url.split('://', 1)[1].split(':', 1)[0].split('/', 1)[0]
         except IndexError:
             return url
 
@@ -181,7 +174,7 @@ def find_window_handle(webdriver, predicate):
         # to switch to it, in which case it can be silently ignored.
         try:
             webdriver.switch_to.window(window_handle)
-        except NoSuchWindowException: # handle closed during iteration
+        except NoSuchWindowException:  # handle closed during iteration
             continue
 
         if predicate(webdriver):
@@ -196,7 +189,7 @@ def make_match_domain_predicate(domain):
         try:
             return get_tld(webdriver.current_url) == domain
         # This exception can occur if the current window handle was closed
-        except NoSuchWindowException: # in case handle becomes closed
+        except NoSuchWindowException:  # in case handle becomes closed
             pass
 
     return predicate
@@ -219,31 +212,46 @@ class RequestsSessionMixin:
             if details['errorMessage'] == 'Unable to set Cookie':
                 raise
 
-    def request(self, method, url, **kwargs):
+    def request(
+        self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        """Request url with the browser's headers and cookies.
+
+        Parameters
+        ----------
+        method : str
+            HTTP method.
+        url : str
+            Target URL. With no window on its domain, a tab opens there for
+            the call.
+        **kwargs : Any
+            Passed to requests.Session.request. A 'cookies' dict overrides
+            browser cookies of the same name.
+
+        Returns
+        -------
+        requests.Response
+            Its cookies are copied into the browser.
+
+        Raises
+        ------
+        SeleniumRequestsException
+            Header capture timed out on the first call.
+        TimeoutException
+            The opened tab hit the page-load timeout. The tab is closed.
+        """
         if not self.__has_webdriver_request_headers:
-            # Workaround for Chrome bug: https://bugs.chromium.org/p/chromedriver/issues/detail?id=1077
-            if self.name == "chrome":
-                window_handles_before = len(self.window_handles)
-                self.requests_session.headers = get_webdriver_request_headers(self)
-
-                # Wait until the newly opened window handle is closed again, to prevent switching to it just as it is
-                # about to be closed
-                while len(self.window_handles) > window_handles_before:
-                    time.sleep(0.01)
-            else:
-                self.requests_session.headers = get_webdriver_request_headers(self)
-
+            self.requests_session.headers = get_webdriver_request_headers(self)
             self.__has_webdriver_request_headers = True
 
             # Delete cookies from the request headers, to prevent overwriting manually set cookies later. This should
             # only happen when the webdriver has cookies set for the localhost
-            if "cookie" in self.requests_session.headers:
-                del self.requests_session.headers["cookie"]
+            if 'cookie' in self.requests_session.headers:
+                del self.requests_session.headers['cookie']
 
         original_window_handle = None
         opened_window_handle = None
         requested_tld = get_tld(url)
-        if not get_tld(self.current_url) == requested_tld:
+        if get_tld(self.current_url) != requested_tld:
             original_window_handle = self.current_window_handle
 
             # Try to find an existing window handle that matches the requested top-level domain
@@ -252,34 +260,21 @@ class RequestsSessionMixin:
 
             # Create a new window handle manually in case it wasn't found
             if not window_handle:
-                previous_window_handles = set(self.window_handles)
                 components = urllib.parse.urlsplit(url)
-                self.execute_script(f"window.open('{components.scheme}://{components.netloc}/', '_blank');")
-                difference = set(self.window_handles) - previous_window_handles
-
-                if len(difference) == 1:
-                    opened_window_handle = difference.pop()
-                    self.switch_to.window(opened_window_handle)
-                else:
-                    logger.warning(FIND_WINDOW_HANDLE_WARNING)
-                    opened_window_handle = find_window_handle(self, predicate)
-
-                    # Window handle could not be found during first pass. There might have been a redirect and the top-
-                    # level domain changed
-                    if not opened_window_handle:
-                        response = self.requests_session.get(url, stream=True)
-                        current_tld = get_tld(response.url)
-                        if current_tld != requested_tld:
-                            predicate = make_match_domain_predicate(current_tld)
-                            opened_window_handle = find_window_handle(self, predicate)
-                            if not opened_window_handle:
-                                raise SeleniumRequestsException("window handle could not be found")
+                self.switch_to.new_window('tab')
+                opened_window_handle = self.current_window_handle
+                try:
+                    self.get(f'{components.scheme}://{components.netloc}/')
+                except TimeoutException:
+                    self.close()
+                    self.switch_to.window(original_window_handle)
+                    raise
 
         # Acquire WebDriver's cookies and merge them with potentially passed cookies
         cookies = prepare_requests_cookies(self.get_cookies())
-        if "cookies" in kwargs:
-            cookies.update(kwargs["cookies"])
-        kwargs["cookies"] = cookies
+        if 'cookies' in kwargs:
+            cookies.update(kwargs['cookies'])
+        kwargs['cookies'] = cookies
 
         response = self.requests_session.request(method, url, **kwargs)
 
@@ -290,11 +285,11 @@ class RequestsSessionMixin:
         for cookie in response.cookies:
             # Setting domain to None automatically instructs most webdrivers to use the domain of the current window
             # handle
-            cookie_dict = {"domain": cookie.domain, "name": cookie.name, "value": cookie.value, "secure": cookie.secure}
+            cookie_dict = {'domain': cookie.domain, 'name': cookie.name, 'value': cookie.value, 'secure': cookie.secure}
             if cookie.expires:
-                cookie_dict["expiry"] = cookie.expires
+                cookie_dict['expiry'] = cookie.expires
             if cookie.path_specified:
-                cookie_dict["path"] = cookie.path
+                cookie_dict['path'] = cookie.path
 
             self.add_cookie(cookie_dict)
 
