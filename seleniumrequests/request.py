@@ -10,13 +10,12 @@ import http.server
 import json
 import logging
 import threading
-import time
 import urllib.parse
 from typing import Any
 
 import requests
 import tldextract
-from selenium.common.exceptions import NoSuchWindowException, TimeoutException
+from selenium.common.exceptions import NoSuchWindowException
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.common.utils import free_port
 from selenium.webdriver.remote.webdriver import WebDriver
@@ -26,8 +25,7 @@ logger = logging.getLogger(__name__)
 
 HEADERS_TIMEOUT_SECONDS = 10
 HEADERS = None
-UPDATER_HEADERS_MUTEX = threading.Semaphore()
-UPDATER_HEADERS_MUTEX.acquire()
+HEADERS_CAPTURED = threading.Event()
 
 
 class SeleniumRequestsException(Exception):
@@ -45,7 +43,7 @@ class _HTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         HEADERS = requests.structures.CaseInsensitiveDict(self.headers)
-        UPDATER_HEADERS_MUTEX.release()
+        HEADERS_CAPTURED.set()
 
         self.send_response(200)
         self.end_headers()
@@ -107,19 +105,20 @@ def get_webdriver_request_headers(
     SeleniumRequestsException
         No request reached the local server within HEADERS_TIMEOUT_SECONDS.
     """
-    global HEADERS
+    HEADERS_CAPTURED.clear()
     address = run_http_server(_HTTPRequestHandler)
     original_window_handle = webdriver.current_window_handle
 
     webdriver.switch_to.new_window('tab')
-    webdriver.get(address)
-    webdriver.close()
-    webdriver.switch_to.window(original_window_handle)
+    try:
+        webdriver.get(address)
+    finally:
+        webdriver.close()
+        webdriver.switch_to.window(original_window_handle)
 
-    if not UPDATER_HEADERS_MUTEX.acquire(timeout=HEADERS_TIMEOUT_SECONDS):
+    if not HEADERS_CAPTURED.wait(timeout=HEADERS_TIMEOUT_SECONDS):
         raise SeleniumRequestsException(f'no request reached {address}')
     headers = HEADERS
-    HEADERS = None
 
     # Remove the host header, which will simply contain the localhost address of the HTTPRequestHandler instance
     del headers['host']
@@ -237,7 +236,12 @@ class RequestsSessionMixin:
         SeleniumRequestsException
             Header capture timed out on the first call.
         TimeoutException
-            The opened tab hit the page-load timeout. The tab is closed.
+            The opened tab hit the page-load timeout.
+
+        Notes
+        -----
+        - On any raise, the opened tab is closed and the original window is
+          current again.
         """
         if not self.__has_webdriver_request_headers:
             self.requests_session.headers = get_webdriver_request_headers(self)
@@ -251,54 +255,47 @@ class RequestsSessionMixin:
         original_window_handle = None
         opened_window_handle = None
         requested_tld = get_tld(url)
-        if get_tld(self.current_url) != requested_tld:
-            original_window_handle = self.current_window_handle
+        try:
+            if get_tld(self.current_url) != requested_tld:
+                original_window_handle = self.current_window_handle
 
-            # Try to find an existing window handle that matches the requested top-level domain
-            predicate = make_match_domain_predicate(requested_tld)
-            window_handle = find_window_handle(self, predicate)
+                # Try to find an existing window handle that matches the requested top-level domain
+                predicate = make_match_domain_predicate(requested_tld)
+                window_handle = find_window_handle(self, predicate)
 
-            # Create a new window handle manually in case it wasn't found
-            if not window_handle:
-                components = urllib.parse.urlsplit(url)
-                self.switch_to.new_window('tab')
-                opened_window_handle = self.current_window_handle
-                try:
+                # Create a new window handle manually in case it wasn't found
+                if not window_handle:
+                    components = urllib.parse.urlsplit(url)
+                    self.switch_to.new_window('tab')
+                    opened_window_handle = self.current_window_handle
                     self.get(f'{components.scheme}://{components.netloc}/')
-                except TimeoutException:
-                    self.close()
-                    self.switch_to.window(original_window_handle)
-                    raise
 
-        # Acquire WebDriver's cookies and merge them with potentially passed cookies
-        cookies = prepare_requests_cookies(self.get_cookies())
-        if 'cookies' in kwargs:
-            cookies.update(kwargs['cookies'])
-        kwargs['cookies'] = cookies
+            # Acquire WebDriver's cookies and merge them with potentially passed cookies
+            cookies = prepare_requests_cookies(self.get_cookies())
+            if 'cookies' in kwargs:
+                cookies.update(kwargs['cookies'])
+            kwargs['cookies'] = cookies
 
-        response = self.requests_session.request(method, url, **kwargs)
+            response = self.requests_session.request(method, url, **kwargs)
 
-        # Set cookies received from the HTTP response in the WebDriver
-        # Bug geckodriver (takes time to update response url,  fix with timeout)
-        while (current_tld := get_tld(self.current_url)) == 'about:blank':
-            time.sleep(0.1)
-        for cookie in response.cookies:
-            # Setting domain to None automatically instructs most webdrivers to use the domain of the current window
-            # handle
-            cookie_dict = {'domain': cookie.domain, 'name': cookie.name, 'value': cookie.value, 'secure': cookie.secure}
-            if cookie.expires:
-                cookie_dict['expiry'] = cookie.expires
-            if cookie.path_specified:
-                cookie_dict['path'] = cookie.path
+            # Set cookies received from the HTTP response in the WebDriver
+            for cookie in response.cookies:
+                # Setting domain to None automatically instructs most webdrivers to use the domain of the current window
+                # handle
+                cookie_dict = {'domain': cookie.domain, 'name': cookie.name, 'value': cookie.value, 'secure': cookie.secure}
+                if cookie.expires:
+                    cookie_dict['expiry'] = cookie.expires
+                if cookie.path_specified:
+                    cookie_dict['path'] = cookie.path
 
-            self.add_cookie(cookie_dict)
-
-        # Don't keep cookies in the Requests session, only use the WebDriver's
-        self.requests_session.cookies.clear()
-        if opened_window_handle:
-            self.close()
-        if original_window_handle:
-            self.switch_to.window(original_window_handle)
+                self.add_cookie(cookie_dict)
+        finally:
+            # Don't keep cookies in the Requests session, only use the WebDriver's
+            self.requests_session.cookies.clear()
+            if opened_window_handle:
+                self.close()
+            if original_window_handle:
+                self.switch_to.window(original_window_handle)
 
         return response
 

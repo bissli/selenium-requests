@@ -3,12 +3,15 @@ import http.cookies
 import http.server
 import json
 import logging
+import types
 
 import pytest
 import requests
 from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service as ChromeService
 from seleniumrequests import Chrome, Firefox
+from seleniumrequests import request as request_module
 from seleniumrequests.request import run_http_server
 from smart_webdriver_manager import ChromeDriverManager
 
@@ -176,7 +179,18 @@ def make_cookie_test(webdriver_class, version):
     return test_cookies
 
 
-def test_chrome_request_with_popup_blocker(echo_header_server):
+@pytest.fixture
+def blocking_chrome():
+    """Headless Chrome with its popup blocker on."""
+    options = webdriver.ChromeOptions()
+    options.add_argument('--headless=new')
+    options.add_experimental_option('excludeSwitches', ['disable-popup-blocking'])
+    driver = Chrome(options=options)
+    yield driver
+    driver.quit()
+
+
+def test_chrome_request_with_popup_blocker(blocking_chrome, echo_header_server):
     """Verify request() sends the page's headers under Chrome's popup blocker.
 
     Mutation: script window.open() in place of new_window('tab'), or the
@@ -184,26 +198,81 @@ def test_chrome_request_with_popup_blocker(echo_header_server):
     Oracle: requests' default User-Agent; Sec-Fetch-Dest 'document', which
       Chrome sends for a page and not an icon; the one original window.
     """
-    options = webdriver.ChromeOptions()
-    options.add_argument('--headless=new')
-    options.add_experimental_option('excludeSwitches', ['disable-popup-blocking'])
-    driver = Chrome(options=options)
-    try:
-        original_window_handle = driver.current_window_handle
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(driver.request, 'GET', echo_header_server)
-        # Without this, the executor's exit waits on a hung request().
-        executor.shutdown(wait=False)
-        response = future.result(timeout=60)
-        sent_headers = requests.structures.CaseInsensitiveDict(
-            json.loads(response.headers['echo']))
+    original_window_handle = blocking_chrome.current_window_handle
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(blocking_chrome.request, 'GET', echo_header_server)
+    # Without this, the executor's exit waits on a hung request().
+    executor.shutdown(wait=False)
+    response = future.result(timeout=60)
+    sent_headers = requests.structures.CaseInsensitiveDict(
+        json.loads(response.headers['echo']))
 
-        assert sent_headers['user-agent'] != requests.utils.default_user_agent()
-        assert sent_headers['sec-fetch-dest'] == 'document'
-        assert driver.window_handles == [original_window_handle]
-        assert driver.current_window_handle == original_window_handle
-    finally:
-        driver.quit()
+    assert sent_headers['user-agent'] != requests.utils.default_user_agent()
+    assert sent_headers['sec-fetch-dest'] == 'document'
+    assert blocking_chrome.window_handles == [original_window_handle]
+    assert blocking_chrome.current_window_handle == original_window_handle
+
+
+def test_chrome_request_failure_restores_window(blocking_chrome):
+    """Verify a failed request closes the tab request() opened.
+
+    Mutation: no try/finally around the request and cookie copy.
+    Oracle: the one original window, current, after requests raises for
+      port 9, where nothing listens.
+    """
+    original_window_handle = blocking_chrome.current_window_handle
+
+    with pytest.raises(requests.ConnectionError):
+        blocking_chrome.request('GET', 'http://localhost:9/')
+
+    assert blocking_chrome.window_handles == [original_window_handle]
+    assert blocking_chrome.current_window_handle == original_window_handle
+
+
+def test_header_capture_timeout_raises(monkeypatch):
+    """Verify header capture raises when no request reaches its server, even
+    after a stray request to an earlier capture server.
+
+    Mutation: the wait() result ignored, or the capture signal not reset
+      per capture, so the stray request's headers return instead.
+    Oracle: a driver stub whose get() never requests the page.
+    """
+    monkeypatch.setattr(request_module, 'HEADERS_TIMEOUT_SECONDS', 0.1)
+    requests.get(run_http_server(request_module._HTTPRequestHandler))
+    silent_driver = types.SimpleNamespace(
+        current_window_handle='original',
+        switch_to=types.SimpleNamespace(
+            new_window=lambda kind: None, window=lambda handle: None),
+        get=lambda url: None,
+        close=lambda: None)
+
+    with pytest.raises(request_module.SeleniumRequestsException):
+        request_module.get_webdriver_request_headers(silent_driver)
+
+
+def test_header_capture_failure_restores_window():
+    """Verify a failed header-capture load closes its tab and switches back.
+
+    Mutation: no try/finally around the capture tab's get().
+    Oracle: a driver stub whose get() raises and which records its calls.
+    """
+    calls = []
+
+    def failing_get(url):
+        raise TimeoutException('page load')
+
+    failing_driver = types.SimpleNamespace(
+        current_window_handle='original',
+        switch_to=types.SimpleNamespace(
+            new_window=lambda kind: calls.append('new_window'),
+            window=lambda handle: calls.append(('window', handle))),
+        get=failing_get,
+        close=lambda: calls.append('close'))
+
+    with pytest.raises(TimeoutException):
+        request_module.get_webdriver_request_headers(failing_driver)
+
+    assert calls == ['new_window', 'close', ('window', 'original')]
 
 
 for webdriver_class, versions in WEBDRIVER_CLASSES:
