@@ -52,6 +52,13 @@ class _HTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         logger.debug(f'[ {threading.current_thread().name} ] {self.address_string()} - [{self.log_date_time_string()}] {format % args}')
 
 
+class _ExclusiveHTTPServer(http.server.ThreadingHTTPServer):
+    """Threaded HTTP server whose bind fails on a port already in use.
+    """
+    # On Windows, SO_REUSEADDR lets two such servers share one port.
+    allow_reuse_address = False
+
+
 def run_http_server(request_handler_class):
     """
     >>> address = run_http_server(_HTTPRequestHandler)
@@ -67,7 +74,7 @@ def run_http_server(request_handler_class):
         port = free_port()
         try:
             # A single-threaded server blocks on Chrome's idle preconnects.
-            httpd = http.server.ThreadingHTTPServer(
+            httpd = _ExclusiveHTTPServer(
                 ('127.0.0.1', port), request_handler_class)
             break
         except OSError:

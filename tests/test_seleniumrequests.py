@@ -3,6 +3,7 @@ import http.cookies
 import http.server
 import json
 import logging
+import socket
 import types
 
 import pytest
@@ -10,6 +11,7 @@ import requests
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.service import Service as ChromeService
+from selenium.webdriver.common.utils import free_port
 from seleniumrequests import Chrome, Firefox
 from seleniumrequests import request as request_module
 from seleniumrequests.request import run_http_server
@@ -285,6 +287,27 @@ def test_capture_server_listens_on_loopback_only():
 
     with pytest.raises(requests.ConnectionError):
         requests.get(address.replace('127.0.0.1', '127.0.0.2'), timeout=5)
+
+
+def test_capture_server_skips_a_held_port(monkeypatch):
+    """Verify run_http_server retries past a port another socket listens on.
+
+    Mutation: SO_REUSEADDR left on, which on Windows binds the held port.
+    Oracle: a listening SO_REUSEADDR socket, as http.server sets, on the
+      first port free_port() offers. Windows shares a port only when both
+      sockets set it, and Linux refuses either way, so only Windows catches
+      the mutation.
+    """
+    with socket.socket() as holder:
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(('127.0.0.1', 0))
+        holder.listen()
+        held_port = holder.getsockname()[1]
+        offered_ports = iter([held_port, free_port()])
+        monkeypatch.setattr(request_module, 'free_port', lambda: next(offered_ports))
+        address = run_http_server(request_module._HTTPRequestHandler)
+
+    assert not address.endswith(f':{held_port}')
 
 
 for webdriver_class, versions in WEBDRIVER_CLASSES:
